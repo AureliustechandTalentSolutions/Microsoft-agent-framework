@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
 from copy import copy
 from typing import Any, ClassVar, Union
 
@@ -17,14 +17,14 @@ from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.images_response import ImagesResponse
 from openai.types.responses.response import Response
 from openai.types.responses.response_stream_event import ResponseStreamEvent
-from packaging import version
+from packaging.version import parse
 from pydantic import SecretStr
 
 from .._logging import get_logger
 from .._pydantic import AFBaseSettings
 from .._serialization import SerializationMixin
 from .._telemetry import APP_INFO, USER_AGENT_KEY, prepend_agent_framework_to_user_agent
-from .._types import ChatOptions
+from .._tools import FunctionTool, HostedCodeInterpreterTool, HostedFileSearchTool, ToolProtocol
 from ..exceptions import ServiceInitializationError
 
 logger: logging.Logger = get_logger("agent_framework.openai")
@@ -43,12 +43,10 @@ RESPONSE_TYPE = Union[
     _legacy_response.HttpxBinaryResponseContent,
 ]
 
-OPTION_TYPE = Union[ChatOptions, dict[str, Any]]
+OPTION_TYPE = dict[str, Any]
 
 
-__all__ = [
-    "OpenAISettings",
-]
+__all__ = ["OpenAISettings"]
 
 
 def _check_openai_version_for_callable_api_key() -> None:
@@ -58,14 +56,14 @@ def _check_openai_version_for_callable_api_key() -> None:
     If the version is too old, raise a ServiceInitializationError with helpful message.
     """
     try:
-        current_version = version.parse(openai.__version__)
-        min_required_version = version.parse("1.106.0")
+        current_version = parse(openai.__version__)
+        min_required_version = parse("1.106.0")
 
         if current_version < min_required_version:
             raise ServiceInitializationError(
                 f"Callable API keys require OpenAI SDK >= 1.106.0, but you have {openai.__version__}. "
                 f"Please upgrade with 'pip install openai>=1.106.0' or provide a string API key instead. "
-                f"Note: If you're using mem0ai, you may need to upgrade to mem0ai>=0.1.118 "
+                f"Note: If you're using mem0ai, you may need to upgrade to mem0ai>=1.0.0 "
                 f"to allow newer OpenAI versions."
             )
     except ServiceInitializationError:
@@ -127,24 +125,25 @@ class OpenAIBase(SerializationMixin):
 
     INJECTABLE: ClassVar[set[str]] = {"client"}
 
-    def __init__(self, *, client: AsyncOpenAI, model_id: str, **kwargs: Any) -> None:
+    def __init__(self, *, model_id: str | None = None, client: AsyncOpenAI | None = None, **kwargs: Any) -> None:
         """Initialize OpenAIBase.
 
         Keyword Args:
             client: The AsyncOpenAI client instance.
-            model_id: The AI model ID to use (non-empty, whitespace stripped).
+            model_id: The AI model ID to use.
             **kwargs: Additional keyword arguments.
         """
-        if not model_id or not model_id.strip():
-            raise ValueError("model_id must be a non-empty string")
         self.client = client
-        self.model_id = model_id.strip()
+        self.model_id = None
+        if model_id:
+            self.model_id = model_id.strip()
 
-        # Call super().__init__() to continue MRO chain (e.g., BaseChatClient)
+        # Call super().__init__() to continue MRO chain (e.g., RawChatClient)
         # Extract known kwargs that belong to other base classes
         additional_properties = kwargs.pop("additional_properties", None)
         middleware = kwargs.pop("middleware", None)
         instruction_role = kwargs.pop("instruction_role", None)
+        function_invocation_configuration = kwargs.pop("function_invocation_configuration", None)
 
         # Build super().__init__() args
         super_kwargs = {}
@@ -152,6 +151,8 @@ class OpenAIBase(SerializationMixin):
             super_kwargs["additional_properties"] = additional_properties
         if middleware is not None:
             super_kwargs["middleware"] = middleware
+        if function_invocation_configuration is not None:
+            super_kwargs["function_invocation_configuration"] = function_invocation_configuration
 
         # Call super().__init__() with filtered kwargs
         super().__init__(**super_kwargs)
@@ -161,6 +162,21 @@ class OpenAIBase(SerializationMixin):
             self.instruction_role = instruction_role
         for key, value in kwargs.items():
             setattr(self, key, value)
+
+    async def _initialize_client(self) -> None:
+        """Initialize OpenAI client asynchronously.
+
+        Override in subclasses to initialize the OpenAI client asynchronously.
+        """
+        pass
+
+    async def _ensure_client(self) -> AsyncOpenAI:
+        """Ensure OpenAI client is initialized."""
+        await self._initialize_client()
+        if self.client is None:
+            raise ServiceInitializationError("OpenAI client is not initialized")
+
+        return self.client
 
     def _get_api_key(
         self, api_key: str | SecretStr | Callable[[], str | Awaitable[str]] | None
@@ -260,6 +276,77 @@ class OpenAIConfigMixin(OpenAIBase):
         if instruction_role:
             args["instruction_role"] = instruction_role
 
-        # Ensure additional_properties and middleware are passed through kwargs to BaseChatClient
-        # These are consumed by BaseChatClient.__init__ via kwargs
+        # Ensure additional_properties and middleware are passed through kwargs to RawChatClient
+        # These are consumed by RawChatClient.__init__ via kwargs
         super().__init__(**args, **kwargs)
+
+
+def to_assistant_tools(
+    tools: Sequence[ToolProtocol | MutableMapping[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Convert Agent Framework tools to OpenAI Assistants API format.
+
+    Args:
+        tools: Normalized tools (from ChatOptions.tools).
+
+    Returns:
+        List of tool definitions for OpenAI Assistants API.
+    """
+    if not tools:
+        return []
+
+    tool_definitions: list[dict[str, Any]] = []
+
+    for tool in tools:
+        if isinstance(tool, FunctionTool):
+            tool_definitions.append(tool.to_json_schema_spec())
+        elif isinstance(tool, HostedCodeInterpreterTool):
+            tool_definitions.append({"type": "code_interpreter"})
+        elif isinstance(tool, HostedFileSearchTool):
+            params: dict[str, Any] = {"type": "file_search"}
+            if tool.max_results is not None:
+                params["file_search"] = {"max_num_results": tool.max_results}
+            tool_definitions.append(params)
+        elif isinstance(tool, MutableMapping):
+            # Pass through raw dict definitions
+            tool_definitions.append(dict(tool))
+
+    return tool_definitions
+
+
+def from_assistant_tools(
+    assistant_tools: list[Any] | None,
+) -> list[ToolProtocol]:
+    """Convert OpenAI Assistant tools to Agent Framework format.
+
+    This converts hosted tools (code_interpreter, file_search) from an OpenAI
+    Assistant definition back to Agent Framework tool instances.
+
+    Note: Function tools are skipped - user must provide implementations separately.
+
+    Args:
+        assistant_tools: Tools from OpenAI Assistant object (assistant.tools).
+
+    Returns:
+        List of Agent Framework tool instances for hosted tools.
+    """
+    if not assistant_tools:
+        return []
+
+    tools: list[ToolProtocol] = []
+
+    for tool in assistant_tools:
+        if hasattr(tool, "type"):
+            tool_type = tool.type
+        elif isinstance(tool, dict):
+            tool_type = tool.get("type")
+        else:
+            tool_type = None
+
+        if tool_type == "code_interpreter":
+            tools.append(HostedCodeInterpreterTool())
+        elif tool_type == "file_search":
+            tools.append(HostedFileSearchTool())
+        # Skip function tools - user must provide implementations
+
+    return tools

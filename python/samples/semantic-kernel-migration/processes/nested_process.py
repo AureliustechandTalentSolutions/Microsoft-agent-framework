@@ -17,7 +17,7 @@ from agent_framework import (
     WorkflowBuilder,
     WorkflowContext,
     WorkflowExecutor,
-    WorkflowOutputEvent,
+    
     handler,
 )
 from pydantic import BaseModel, Field
@@ -136,7 +136,7 @@ async def run_semantic_kernel_nested_process() -> None:
         initial_event=ProcessEvents.START_PROCESS.value,
         data="Test",
     )
-    process_info = await process_handle.get_state()
+    process_info = await process_handle.get_executor_state()
 
     inner_process: KernelProcess | None = next(
         (s for s in process_info.steps if s.state.name == "Inner"),
@@ -256,8 +256,8 @@ async def run_agent_framework_nested_workflow(initial_message: str) -> Sequence[
     )
 
     results: list[str] = []
-    async for event in outer_workflow.run_stream(initial_message):
-        if isinstance(event, WorkflowOutputEvent):
+    async for event in outer_workflow.run(initial_message, stream=True):
+        if event.type == "output":
             results.append(cast(str, event.data))
 
     return results

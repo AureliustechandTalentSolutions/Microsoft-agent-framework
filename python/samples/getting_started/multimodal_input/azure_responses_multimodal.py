@@ -3,7 +3,7 @@
 import asyncio
 from pathlib import Path
 
-from agent_framework import ChatMessage, DataContent, Role, TextContent
+from agent_framework import ChatMessage, Content
 from agent_framework.azure import AzureOpenAIResponsesClient
 from azure.identity import AzureCliCredential
 
@@ -34,8 +34,11 @@ async def test_image() -> None:
 
     image_uri = create_sample_image()
     message = ChatMessage(
-        role=Role.USER,
-        contents=[TextContent(text="What's in this image?"), DataContent(uri=image_uri, media_type="image/png")],
+        role="user",
+        contents=[
+            Content.from_text(text="What's in this image?"),
+            Content.from_uri(uri=image_uri, media_type="image/png"),
+        ],
     )
 
     response = await client.get_response(message)
@@ -48,10 +51,10 @@ async def test_pdf() -> None:
 
     pdf_bytes = load_sample_pdf()
     message = ChatMessage(
-        role=Role.USER,
+        role="user",
         contents=[
-            TextContent(text="What information can you extract from this document?"),
-            DataContent(
+            Content.from_text(text="What information can you extract from this document?"),
+            Content.from_data(
                 data=pdf_bytes,
                 media_type="application/pdf",
                 additional_properties={"filename": "sample.pdf"},

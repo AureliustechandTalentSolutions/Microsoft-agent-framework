@@ -8,7 +8,6 @@ import pytest
 from agent_framework import (
     EdgeDuplicationError,
     Executor,
-    ExecutorDuplicationError,
     GraphConnectivityError,
     TypeCompatibilityError,
     ValidationTypeEnum,
@@ -83,11 +82,10 @@ def test_duplicate_executor_ids_fail_validation():
     executor1 = StringExecutor(id="dup")
     executor2 = IntExecutor(id="dup")
 
-    with pytest.raises(ExecutorDuplicationError) as exc_info:
+    with pytest.raises(ValueError) as exc_info:
         (WorkflowBuilder().add_edge(executor1, executor2).set_start_executor(executor1).build())
 
-    assert exc_info.value.executor_id == "dup"
-    assert exc_info.value.validation_type == ValidationTypeEnum.EXECUTOR_DUPLICATION
+    assert str(exc_info.value) == "Duplicate executor ID 'dup' detected in workflow."
 
 
 def test_edge_duplication_validation_fails():
@@ -179,13 +177,13 @@ def test_graph_connectivity_isolated_executors():
     executors: dict[str, Executor] = {executor1.id: executor1, executor2.id: executor2, executor3.id: executor3}
 
     with pytest.raises(GraphConnectivityError) as exc_info:
-        validate_workflow_graph(edge_groups, executors, executor1)
+        validate_workflow_graph(edge_groups, executors, executor1, [])
 
     assert "unreachable" in str(exc_info.value).lower()
     assert "executor3" in str(exc_info.value)
 
 
-def test_start_executor_not_in_graph():
+def test_disconnected_start_executor_not_in_graph():
     executor1 = StringExecutor(id="executor1")
     executor2 = StringExecutor(id="executor2")
     executor3 = StringExecutor(id="executor3")  # Not in graph
@@ -193,7 +191,7 @@ def test_start_executor_not_in_graph():
     with pytest.raises(GraphConnectivityError) as exc_info:
         WorkflowBuilder().add_edge(executor1, executor2).set_start_executor(executor3).build()
 
-    assert "not present in the workflow graph" in str(exc_info.value)
+    assert "The following executors are unreachable from the start executor 'executor3'" in str(exc_info.value)
 
 
 def test_missing_start_executor():
@@ -260,12 +258,12 @@ def test_direct_validation_function():
     executors: dict[str, Executor] = {executor1.id: executor1, executor2.id: executor2}
 
     # This should not raise any exceptions
-    validate_workflow_graph(edge_groups, executors, executor1)
+    validate_workflow_graph(edge_groups, executors, executor1, [])
 
     # Test with invalid start executor
     executor3 = StringExecutor(id="executor3")
     with pytest.raises(GraphConnectivityError):
-        validate_workflow_graph(edge_groups, executors, executor3)
+        validate_workflow_graph(edge_groups, executors, executor3, [])
 
 
 def test_fan_out_validation():
@@ -387,28 +385,6 @@ def test_dead_end_detection(caplog: Any) -> None:
     assert "Verify these are intended as final nodes" in caplog.text
 
 
-def test_cycle_detection_warning(caplog: Any) -> None:
-    caplog.set_level(logging.WARNING)
-
-    executor1 = StringExecutor(id="executor1")
-    executor2 = StringExecutor(id="executor2")
-    executor3 = StringExecutor(id="executor3")
-
-    # Create a cycle: executor1 -> executor2 -> executor3 -> executor1
-    workflow = (
-        WorkflowBuilder()
-        .add_edge(executor1, executor2)
-        .add_edge(executor2, executor3)
-        .add_edge(executor3, executor1)
-        .set_start_executor(executor1)
-        .build()
-    )
-
-    assert workflow is not None
-    assert "Cycle detected in the workflow graph" in caplog.text
-    assert "Ensure termination or iteration limits exist" in caplog.text
-
-
 def test_successful_type_compatibility_logging(caplog: Any) -> None:
     caplog.set_level(logging.DEBUG)
 
@@ -420,51 +396,6 @@ def test_successful_type_compatibility_logging(caplog: Any) -> None:
     assert workflow is not None
     assert "Type compatibility validated for edge" in caplog.text
     assert "Compatible type pairs" in caplog.text
-
-
-def test_complex_cycle_detection(caplog: Any) -> None:
-    caplog.set_level(logging.WARNING)
-
-    # Create a more complex graph with multiple cycles
-    executor1 = StringExecutor(id="executor1")
-    executor2 = StringExecutor(id="executor2")
-    executor3 = StringExecutor(id="executor3")
-    executor4 = StringExecutor(id="executor4")
-
-    # Create multiple paths and cycles
-    workflow = (
-        WorkflowBuilder()
-        .add_edge(executor1, executor2)
-        .add_edge(executor2, executor3)
-        .add_edge(executor3, executor4)
-        .add_edge(executor4, executor2)  # Creates cycle: executor2 -> executor3 -> executor4 -> executor2
-        .set_start_executor(executor1)
-        .build()
-    )
-
-    assert workflow is not None
-    assert "Cycle detected in the workflow graph" in caplog.text
-
-
-def test_no_cycles_in_simple_chain(caplog: Any) -> None:
-    caplog.set_level(logging.WARNING)
-
-    executor1 = StringExecutor(id="executor1")
-    executor2 = StringExecutor(id="executor2")
-    executor3 = StringExecutor(id="executor3")
-
-    # Simple chain without cycles
-    workflow = (
-        WorkflowBuilder()
-        .add_edge(executor1, executor2)
-        .add_edge(executor2, executor3)
-        .set_start_executor(executor1)
-        .build()
-    )
-
-    assert workflow is not None
-    # Should not log cycle detection
-    assert "Cycle detected" not in caplog.text
 
 
 def test_multiple_dead_ends_detection(caplog: Any) -> None:
@@ -626,3 +557,155 @@ def test_handler_ctx_any_is_allowed_but_skips_type_checks(caplog: Any) -> None:
     # Builds; later edges from this executor will skip type compatibility when outputs are unspecified
     wf = WorkflowBuilder().add_edge(start, any_out).set_start_executor(start).build()
     assert wf is not None
+
+
+# region Output Validation Tests
+
+
+class OutputExecutor(Executor):
+    @handler
+    async def handle_string(self, message: str, ctx: WorkflowContext[str, str]) -> None:
+        pass
+
+
+def test_output_validation_with_valid_output_executors():
+    """Test that output validation passes when output executors exist and have output types."""
+    executor1 = OutputExecutor(id="executor1")
+    executor2 = OutputExecutor(id="executor2")
+
+    # Build workflow with valid output executors
+    workflow = (
+        WorkflowBuilder()
+        .add_edge(executor1, executor2)
+        .set_start_executor(executor1)
+        .with_output_from([executor2])
+        .build()
+    )
+
+    assert workflow is not None
+    assert workflow._output_executors == ["executor2"]
+
+
+def test_output_validation_with_multiple_valid_output_executors():
+    """Test that output validation passes with multiple valid output executors."""
+    executor1 = OutputExecutor(id="executor1")
+    executor2 = OutputExecutor(id="executor2")
+    executor3 = OutputExecutor(id="executor3")
+
+    workflow = (
+        WorkflowBuilder()
+        .add_edge(executor1, executor2)
+        .add_edge(executor2, executor3)
+        .set_start_executor(executor1)
+        .with_output_from([executor1, executor3])
+        .build()
+    )
+
+    assert workflow is not None
+    assert set(workflow._output_executors) == {"executor1", "executor3"}
+
+
+def test_output_validation_fails_for_nonexistent_executor():
+    """Test that output validation fails when an output executor doesn't exist in the graph."""
+    executor1 = OutputExecutor(id="executor1")
+    executor2 = OutputExecutor(id="executor2")
+    edge_groups = [SingleEdgeGroup(executor1.id, executor2.id)]
+    executors: dict[str, Executor] = {executor1.id: executor1, executor2.id: executor2}
+
+    # Directly test validation with a nonexistent output executor
+    with pytest.raises(WorkflowValidationError) as exc_info:
+        validate_workflow_graph(edge_groups, executors, executor1, ["nonexistent_executor"])
+
+    assert "not present in the workflow graph" in str(exc_info.value)
+    assert "nonexistent_executor" in str(exc_info.value)
+    assert exc_info.value.validation_type == ValidationTypeEnum.OUTPUT_VALIDATION
+
+
+def test_output_validation_fails_for_executor_without_output_types():
+    """Test that output validation fails when an output executor has no output type annotations."""
+    executor1 = OutputExecutor(id="executor1")
+    no_output_executor = NoOutputTypesExecutor(id="no_output")
+
+    with pytest.raises(WorkflowValidationError) as exc_info:
+        (
+            WorkflowBuilder()
+            .add_edge(executor1, no_output_executor)
+            .set_start_executor(executor1)
+            .with_output_from([no_output_executor])
+            .build()
+        )
+
+    assert "must have output type annotations defined" in str(exc_info.value)
+    assert "no_output" in str(exc_info.value)
+    assert exc_info.value.validation_type == ValidationTypeEnum.OUTPUT_VALIDATION
+
+
+def test_output_validation_empty_list_passes():
+    """Test that output validation passes with an empty output executors list."""
+    executor1 = OutputExecutor(id="executor1")
+    executor2 = OutputExecutor(id="executor2")
+
+    workflow = (
+        WorkflowBuilder().add_edge(executor1, executor2).set_start_executor(executor1).with_output_from([]).build()
+    )
+
+    assert workflow is not None
+    # All executors are outputs
+    assert workflow._output_executors == ["executor1", "executor2"]  # type: ignore
+
+
+def test_output_validation_with_direct_validate_workflow_graph():
+    """Test _output_validation directly via validate_workflow_graph function."""
+    executor1 = OutputExecutor(id="executor1")
+    executor2 = OutputExecutor(id="executor2")
+    edge_groups = [SingleEdgeGroup(executor1.id, executor2.id)]
+    executors: dict[str, Executor] = {executor1.id: executor1, executor2.id: executor2}
+
+    # Valid output executors
+    validate_workflow_graph(edge_groups, executors, executor1, ["executor2"])
+
+    # Invalid output executor (doesn't exist)
+    with pytest.raises(WorkflowValidationError) as exc_info:
+        validate_workflow_graph(edge_groups, executors, executor1, ["nonexistent"])
+
+    assert "not present in the workflow graph" in str(exc_info.value)
+    assert exc_info.value.validation_type == ValidationTypeEnum.OUTPUT_VALIDATION
+
+
+def test_output_validation_with_no_output_types_via_direct_validation():
+    """Test _output_validation fails for executors without output types via direct validation."""
+    executor1 = OutputExecutor(id="executor1")
+    no_output_executor = NoOutputTypesExecutor(id="no_output")
+    edge_groups = [SingleEdgeGroup(executor1.id, no_output_executor.id)]
+    executors: dict[str, Executor] = {executor1.id: executor1, no_output_executor.id: no_output_executor}
+
+    # Should fail because no_output_executor has no output types
+    with pytest.raises(WorkflowValidationError) as exc_info:
+        validate_workflow_graph(edge_groups, executors, executor1, ["no_output"])
+
+    assert "must have output type annotations defined" in str(exc_info.value)
+    assert exc_info.value.validation_type == ValidationTypeEnum.OUTPUT_VALIDATION
+
+
+def test_output_validation_partial_invalid_list():
+    """Test that output validation fails if any executor in the list is invalid."""
+    executor1 = OutputExecutor(id="executor1")
+    executor2 = OutputExecutor(id="executor2")
+    edge_groups = [SingleEdgeGroup(executor1.id, executor2.id)]
+    executors: dict[str, Executor] = {executor1.id: executor1, executor2.id: executor2}
+
+    # First executor is valid, second doesn't exist - validation should fail
+    with pytest.raises(WorkflowValidationError) as exc_info:
+        validate_workflow_graph(edge_groups, executors, executor1, ["executor2", "nonexistent"])
+
+    assert "not present in the workflow graph" in str(exc_info.value)
+    assert "nonexistent" in str(exc_info.value)
+
+
+def test_output_validation_type_enum_value():
+    """Test that OUTPUT_VALIDATION is properly defined in ValidationTypeEnum."""
+    assert hasattr(ValidationTypeEnum, "OUTPUT_VALIDATION")
+    assert ValidationTypeEnum.OUTPUT_VALIDATION.value == "OUTPUT_VALIDATION"
+
+
+# endregion

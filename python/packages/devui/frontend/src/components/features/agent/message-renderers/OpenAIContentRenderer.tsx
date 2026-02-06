@@ -3,16 +3,20 @@
  * This is the CORRECT implementation that works with OpenAI types only
  */
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import {
   Download,
   FileText,
   Code,
   ChevronDown,
-  ChevronUp,
+  ChevronRight,
   Music,
+  Check,
+  X,
+  Clock,
 } from "lucide-react";
 import type { MessageContent } from "@/types/openai";
+import { MarkdownRenderer } from "@/components/ui/markdown-renderer";
 
 interface ContentRendererProps {
   content: MessageContent;
@@ -22,62 +26,26 @@ interface ContentRendererProps {
 
 // Text content renderer
 function TextContentRenderer({ content, className, isStreaming }: ContentRendererProps) {
-  const [isExpanded, setIsExpanded] = useState(false);
-
-  if (content.type !== "text") return null;
+  if (content.type !== "text" && content.type !== "input_text" && content.type !== "output_text") return null;
 
   const text = content.text;
-  const TRUNCATE_LENGTH = 1600;
-  const shouldTruncate = text.length > TRUNCATE_LENGTH;
-  const displayText =
-    shouldTruncate && !isExpanded
-      ? text.slice(0, TRUNCATE_LENGTH) + "..."
-      : text;
 
   return (
-    <div className={`whitespace-pre-wrap break-words ${className || ""}`}>
-      <div
-        className={
-          isExpanded && shouldTruncate ? "max-h-96 overflow-y-auto" : ""
-        }
-      >
-        {displayText}
-        {isStreaming && text.length > 0 && (
-          <span className="ml-1 inline-block h-2 w-2 animate-pulse rounded-full bg-current" />
-        )}
-      </div>
-      {shouldTruncate && (
-        <div className="flex justify-end mt-1">
-          <button
-            onClick={() => setIsExpanded(!isExpanded)}
-            className="inline-flex items-center gap-1 text-xs
-                       bg-background/80 hover:bg-background border border-border/50 hover:border-border
-                       text-muted-foreground hover:text-foreground
-                       transition-colors cursor-pointer px-2 py-1 rounded"
-          >
-            {isExpanded ? (
-              <>
-                less <ChevronUp className="h-3 w-3" />
-              </>
-            ) : (
-              <>
-                {(text.length - TRUNCATE_LENGTH).toLocaleString()} more{" "}
-                <ChevronDown className="h-3 w-3" />
-              </>
-            )}
-          </button>
-        </div>
+    <div className={`break-words ${className || ""}`}>
+      <MarkdownRenderer content={text} />
+      {isStreaming && text.length > 0 && (
+        <span className="ml-1 inline-block h-2 w-2 animate-pulse rounded-full bg-current" />
       )}
     </div>
   );
 }
 
-// Image content renderer
+// Image content renderer (handles both input and output images)
 function ImageContentRenderer({ content, className }: ContentRendererProps) {
   const [imageError, setImageError] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
 
-  if (content.type !== "input_image") return null;
+  if (content.type !== "input_image" && content.type !== "output_image") return null;
 
   const imageUrl = content.image_url;
 
@@ -112,42 +80,139 @@ function ImageContentRenderer({ content, className }: ContentRendererProps) {
   );
 }
 
-// File content renderer
-function FileContentRenderer({ content, className }: ContentRendererProps) {
-  if (content.type !== "input_file") return null;
+// Helper to convert base64 (or data URI) to blob URL for better browser compatibility
+function useBase64ToBlobUrl(data: string | undefined, mimeType: string): string | null {
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
 
-  const fileUrl = content.file_url || content.file_data;
-  const filename = content.filename || "file";
+  useEffect(() => {
+    if (!data) {
+      setBlobUrl(null);
+      return;
+    }
+
+    try {
+      // Handle both data URI format and raw base64
+      let base64Data: string;
+      if (data.startsWith('data:')) {
+        // Extract base64 from data URI (e.g., "data:application/pdf;base64,...")
+        const parts = data.split(',');
+        if (parts.length !== 2) {
+          setBlobUrl(null);
+          return;
+        }
+        base64Data = parts[1];
+      } else {
+        // Raw base64 data
+        base64Data = data;
+      }
+
+      const binaryString = atob(base64Data);
+      const bytes = new Uint8Array(binaryString.length);
+      for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+
+      const blob = new Blob([bytes], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      setBlobUrl(url);
+
+      // Cleanup on unmount or when data changes
+      return () => {
+        URL.revokeObjectURL(url);
+      };
+    } catch (error) {
+      console.error('Failed to convert base64 to blob URL:', error);
+      setBlobUrl(null);
+    }
+  }, [data, mimeType]);
+
+  return blobUrl;
+}
+
+// File content renderer (handles both input and output files)
+function FileContentRenderer({ content, className }: ContentRendererProps) {
+  const [isExpanded, setIsExpanded] = useState(true);
+
+  // Determine file properties (must be before hooks for conditional logic)
+  const isFileContent = content.type === "input_file" || content.type === "output_file";
+  const fileUrl = isFileContent ? (content.file_url || content.file_data) : undefined;
+  const filename = isFileContent ? (content.filename || "file") : undefined;
 
   // Determine file type from filename or data URI
   const isPdf = filename?.toLowerCase().endsWith(".pdf") || fileUrl?.includes("application/pdf");
   const isAudio = filename?.toLowerCase().match(/\.(mp3|wav|m4a|ogg|flac|aac)$/);
 
-  // For PDFs, try to embed
+  // Convert base64 to blob URL for PDFs (better browser compatibility)
+  // Use file_data (raw base64) if available, otherwise try file_url
+  // Hook must be called unconditionally - pass undefined if not a PDF
+  const pdfData = (isFileContent && isPdf) ? (content.file_data || content.file_url) : undefined;
+  const pdfBlobUrl = useBase64ToBlobUrl(pdfData, 'application/pdf');
+
+  // Early return after all hooks
+  if (!isFileContent) return null;
+
+  // Use blob URL if available, otherwise fall back to original URL
+  const effectivePdfUrl = pdfBlobUrl || fileUrl;
+
+  // Helper to open PDF in new tab
+  const openPdfInNewTab = () => {
+    if (effectivePdfUrl) {
+      window.open(effectivePdfUrl, '_blank');
+    }
+  };
+
+  // For PDFs - show a clean card with actions (inline preview is unreliable across browsers)
   if (isPdf && fileUrl) {
     return (
       <div className={`my-2 ${className || ""}`}>
-        <div className="border rounded-lg overflow-hidden">
-          <iframe
-            src={fileUrl}
-            className="w-full h-96"
-            title={filename}
-          />
+        {/* Header with filename and controls */}
+        <div className="flex items-center gap-2 mb-2 px-1">
+          <FileText className="h-4 w-4 text-red-500" />
+          <span className="text-sm font-medium truncate flex-1">{filename}</span>
+          <button
+            onClick={() => setIsExpanded(!isExpanded)}
+            className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1"
+          >
+            {isExpanded ? (
+              <>
+                <ChevronDown className="h-3 w-3" />
+                Collapse
+              </>
+            ) : (
+              <>
+                <ChevronRight className="h-3 w-3" />
+                Expand
+              </>
+            )}
+          </button>
         </div>
-        <div className="flex items-center gap-2 mt-2">
-          <FileText className="h-4 w-4 text-muted-foreground" />
-          <span className="text-sm text-muted-foreground">{filename}</span>
-          {fileUrl && (
-            <a
-              href={fileUrl}
-              download={filename}
-              className="ml-auto text-xs text-primary hover:underline flex items-center gap-1"
-            >
-              <Download className="h-3 w-3" />
-              Download
-            </a>
-          )}
-        </div>
+
+        {/* PDF Card with actions */}
+        {isExpanded && (
+          <div className="border rounded-lg p-6 bg-muted/50 flex flex-col items-center justify-center gap-4">
+            <FileText className="h-16 w-16 text-red-400" />
+            <div className="text-center">
+              <p className="text-sm font-medium mb-1">{filename}</p>
+              <p className="text-xs text-muted-foreground">PDF Document</p>
+            </div>
+            <div className="flex gap-3">
+              <button
+                onClick={openPdfInNewTab}
+                className="text-sm bg-primary text-primary-foreground hover:bg-primary/90 flex items-center gap-2 px-4 py-2 rounded-md transition-colors"
+              >
+                Open in new tab
+              </button>
+              <a
+                href={effectivePdfUrl || fileUrl}
+                download={filename}
+                className="text-sm text-foreground hover:bg-accent flex items-center gap-2 px-4 py-2 border rounded-md transition-colors"
+              >
+                <Download className="h-4 w-4" />
+                Download
+              </a>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -191,15 +256,134 @@ function FileContentRenderer({ content, className }: ContentRendererProps) {
   );
 }
 
+// Data content renderer (for generic structured data outputs)
+function DataContentRenderer({ content, className }: ContentRendererProps) {
+  const [isExpanded, setIsExpanded] = useState(false);
+
+  if (content.type !== "output_data") return null;
+
+  const data = content.data;
+  const mimeType = content.mime_type;
+  const description = content.description;
+
+  // Try to parse as JSON for pretty printing
+  let displayData = data;
+  try {
+    const parsed = JSON.parse(data);
+    displayData = JSON.stringify(parsed, null, 2);
+  } catch {
+    // Not JSON, display as-is
+  }
+
+  return (
+    <div className={`my-2 p-3 border rounded-lg bg-muted ${className || ""}`}>
+      <div
+        className="flex items-center gap-2 cursor-pointer"
+        onClick={() => setIsExpanded(!isExpanded)}
+      >
+        <FileText className="h-4 w-4 text-muted-foreground" />
+        <span className="text-sm font-medium">
+          {description || "Data Output"}
+        </span>
+        <span className="text-xs text-muted-foreground ml-auto">{mimeType}</span>
+        {isExpanded ? (
+          <ChevronDown className="h-4 w-4 text-muted-foreground" />
+        ) : (
+          <ChevronRight className="h-4 w-4 text-muted-foreground" />
+        )}
+      </div>
+      {isExpanded && (
+        <pre className="mt-2 text-xs overflow-auto max-h-64 bg-background p-2 rounded border font-mono">
+          {displayData}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+// Function approval request renderer - compact version
+function FunctionApprovalRequestRenderer({ content, className }: ContentRendererProps) {
+  // Hooks must be called unconditionally
+  const [isExpanded, setIsExpanded] = useState(false);
+
+  // Early return after hooks
+  if (content.type !== "function_approval_request") return null;
+
+  const { status, function_call } = content;
+
+  // Status styling - compact
+  const statusConfig = {
+    pending: {
+      icon: Clock,
+      label: "Awaiting approval",
+      iconClass: "text-amber-600 dark:text-amber-400",
+    },
+    approved: {
+      icon: Check,
+      label: "Approved",
+      iconClass: "text-green-600 dark:text-green-400",
+    },
+    rejected: {
+      icon: X,
+      label: "Rejected",
+      iconClass: "text-red-600 dark:text-red-400",
+    },
+  };
+
+  const config = statusConfig[status];
+  const StatusIcon = config.icon;
+
+  let parsedArgs;
+  try {
+    parsedArgs = typeof function_call.arguments === "string"
+      ? JSON.parse(function_call.arguments)
+      : function_call.arguments;
+  } catch {
+    parsedArgs = function_call.arguments;
+  }
+
+  return (
+    <div className={className}>
+      <button
+        onClick={() => setIsExpanded(!isExpanded)}
+        className="flex items-center gap-2 px-2 py-1 text-xs rounded hover:bg-muted/50 transition-colors w-fit"
+      >
+        <StatusIcon className={`h-3 w-3 ${config.iconClass}`} />
+        <span className="text-muted-foreground font-mono">{function_call.name}</span>
+        <span className={`text-xs ${config.iconClass}`}>{config.label}</span>
+        {isExpanded ? (
+          <span className="text-xs text-muted-foreground">▼</span>
+        ) : (
+          <span className="text-xs text-muted-foreground">▶</span>
+        )}
+      </button>
+
+      {isExpanded && (
+        <div className="ml-5 mt-1 text-xs font-mono text-muted-foreground border-l-2 border-muted pl-3">
+          <pre className="whitespace-pre-wrap break-all">{JSON.stringify(parsedArgs, null, 2)}</pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Main content renderer that delegates to specific renderers
 export function OpenAIContentRenderer({ content, className, isStreaming }: ContentRendererProps) {
   switch (content.type) {
     case "text":
+    case "input_text":
+    case "output_text":
       return <TextContentRenderer content={content} className={className} isStreaming={isStreaming} />;
     case "input_image":
+    case "output_image":
       return <ImageContentRenderer content={content} className={className} />;
     case "input_file":
+    case "output_file":
       return <FileContentRenderer content={content} className={className} />;
+    case "output_data":
+      return <DataContentRenderer content={content} className={className} />;
+    case "function_approval_request":
+      return <FunctionApprovalRequestRenderer content={content} className={className} />;
     default:
       return null;
   }
@@ -223,7 +407,7 @@ export function FunctionCallRenderer({ name, arguments: args, className }: Funct
   }
 
   return (
-    <div className={`my-2 p-3 border rounded-lg bg-blue-50 dark:bg-blue-950/20 ${className || ""}`}>
+    <div className={`my-2 p-3 border rounded bg-blue-50 dark:bg-blue-950/20 ${className || ""}`}>
       <div
         className="flex items-center gap-2 cursor-pointer"
         onClick={() => setIsExpanded(!isExpanded)}
@@ -232,7 +416,11 @@ export function FunctionCallRenderer({ name, arguments: args, className }: Funct
         <span className="text-sm font-medium text-blue-800 dark:text-blue-300">
           Function Call: {name}
         </span>
-        <span className="text-xs text-blue-600 dark:text-blue-400">{isExpanded ? "▼" : "▶"}</span>
+        {isExpanded ? (
+          <ChevronDown className="h-4 w-4 text-blue-600 dark:text-blue-400 ml-auto" />
+        ) : (
+          <ChevronRight className="h-4 w-4 text-blue-600 dark:text-blue-400 ml-auto" />
+        )}
       </div>
       {isExpanded && (
         <div className="mt-2 text-xs font-mono bg-white dark:bg-gray-900 p-2 rounded border">
@@ -264,7 +452,7 @@ export function FunctionResultRenderer({ output, call_id, className }: FunctionR
   }
 
   return (
-    <div className={`my-2 p-3 border rounded-lg bg-green-50 dark:bg-green-950/20 ${className || ""}`}>
+    <div className={`my-2 p-3 border rounded bg-green-50 dark:bg-green-950/20 ${className || ""}`}>
       <div
         className="flex items-center gap-2 cursor-pointer"
         onClick={() => setIsExpanded(!isExpanded)}
@@ -273,7 +461,11 @@ export function FunctionResultRenderer({ output, call_id, className }: FunctionR
         <span className="text-sm font-medium text-green-800 dark:text-green-300">
           Function Result
         </span>
-        <span className="text-xs text-green-600 dark:text-green-400">{isExpanded ? "▼" : "▶"}</span>
+        {isExpanded ? (
+          <ChevronDown className="h-4 w-4 text-green-600 dark:text-green-400 ml-auto" />
+        ) : (
+          <ChevronRight className="h-4 w-4 text-green-600 dark:text-green-400 ml-auto" />
+        )}
       </div>
       {isExpanded && (
         <div className="mt-2 text-xs font-mono bg-white dark:bg-gray-900 p-2 rounded border">
